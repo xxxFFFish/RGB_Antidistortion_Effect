@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import argparse
 import subprocess
@@ -12,7 +13,7 @@ CUTLINE = '--------------------------------' + '--------------------------------
 
 # Constants
 POLYFIT_COEFFS_FILE_PATH = 'raw_data'
-POLYFIT_COEFFS_FILE_NAME = 'polyfit_coeffs.npy'
+POLYFIT_COEFFS_FILE_NAME = 'polyfit_coeffs.npz'
 FIT_SCRIPT = 'fit_data.py'
 SAVE_MAP_NAME = 'map' # Final name is SAVE_MAP_NAME + g_args.map_model + g_args.minisize
 SAVE_MAP_FOLDER = 'map_texture'
@@ -48,33 +49,68 @@ def parse_argument():
 
     g_args = parser.parse_args()
 
+
 def get_polyfit_coeffs():
-    file_path = POLYFIT_COEFFS_FILE_PATH + '/' + POLYFIT_COEFFS_FILE_NAME
+    """Load odd-degree polynomial coefficients (tan(theta) = poly(r)) from polyfit_coeffs.npz.
 
-    if os.path.isfile(file_path):
-        coeffs = np.load(file_path)
-        return coeffs
-    else:
-        script_path = POLYFIT_COEFFS_FILE_PATH + '/' + FIT_SCRIPT
+    Auto-runs raw_data/fit_data.py (default mode) if the npz file does not exist.
 
+    Returns:
+        (coeffs, degrees):
+            coeffs:  ndarray of shape (len(degrees), 3)
+            degrees: 1D int array of odd degrees
+    """
+    file_path = os.path.join(POLYFIT_COEFFS_FILE_PATH, POLYFIT_COEFFS_FILE_NAME)
+
+    if not os.path.isfile(file_path):
+        script_path = os.path.join(POLYFIT_COEFFS_FILE_PATH, FIT_SCRIPT)
         # Find none polyfit coeffs file, need to execute fit script.
-        subprocess.run(['python', script_path])
+        subprocess.run([sys.executable, script_path])
 
-    if os.path.isfile(file_path):
-        coeffs = np.load(file_path)
-        return coeffs
-    else:
+    if not os.path.isfile(file_path):
         print('Get %s error' % (file_path))
-        return np.array([])
+        return np.array([]), np.array([], dtype=np.int32)
 
-def get_r_from_pixel(x: int, y: int):
+    data = np.load(file_path)
+    coeffs = np.asarray(data['coeffs'], dtype=np.float64)
+    degrees = np.asarray(data['degrees'], dtype=np.int32)
+
+    if coeffs.ndim == 1:
+        coeffs = coeffs[:, np.newaxis]
+
+    if coeffs.shape[1] == 1:
+        if not g_args.mono:
+            print('Note: single-channel coeffs detected; duplicating across R/G/B channels')
+        coeffs = np.repeat(coeffs, 3, axis=1)
+
+    return coeffs, degrees
+
+
+def eval_odd_poly(coeffs_ch: np.ndarray, degrees: np.ndarray, x):
+    """Evaluate tan(theta) = sum(coeffs_ch[k] * r**degrees[k])."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    result = np.zeros_like(x_arr, dtype=np.float64)
+    for c, d in zip(coeffs_ch, degrees):
+        result += c * (x_arr ** int(d))
+    return result
+
+
+def get_deriv_at_zero(coeffs_ch: np.ndarray, degrees: np.ndarray) -> float:
+    """Return polynomial derivative at r=0 (the d=1 coefficient)."""
+    for c, d in zip(coeffs_ch, degrees):
+        if int(d) == 1:
+            return float(c)
+    raise ValueError('Degree 1 term is required for derivative at origin')
+
+
+def get_r_from_pixel(x: float, y: float):
     _x = float(x) - g_center_shift_x
     _y = float(y) - g_center_shift_y
     return math.sqrt(_x*_x + _y*_y)
 
-def get_tan_factor_based_on_keeping_center(coeffs: np.ndarray):
-    poly_deriv = np.poly1d(coeffs).deriv(m=1)
-    deriv_center = poly_deriv(0)
+
+def get_tan_factor_based_on_keeping_center(coeffs_ch: np.ndarray, degrees: np.ndarray):
+    deriv_center = get_deriv_at_zero(coeffs_ch, degrees)
 
     # delta_tan_r_center / delta_real_r_center = deriv_center
     # delta_tan_r_center = delta_r_center_map / tan_factor
@@ -83,14 +119,13 @@ def get_tan_factor_based_on_keeping_center(coeffs: np.ndarray):
 
     return 1.0 / deriv_center
 
-def get_tan_factor_based_on_expanding_edge(coeffs: np.ndarray):
-    poly = np.poly1d(coeffs)
 
+def get_tan_factor_based_on_expanding_edge(coeffs_ch: np.ndarray, degrees: np.ndarray):
     r_edge_x = get_r_from_pixel(0, g_args.resolution[1] / 2)
-    tan_r_edge_x = poly(r_edge_x)
+    tan_r_edge_x = float(eval_odd_poly(coeffs_ch, degrees, r_edge_x))
 
     r_edge_y = get_r_from_pixel(g_args.resolution[0] / 2, 0)
-    tan_r_edge_y = poly(r_edge_y)
+    tan_r_edge_y = float(eval_odd_poly(coeffs_ch, degrees, r_edge_y))
 
     # tan_r_edge = r_edge_map / tan_factor
     # expand edge to screen edge: r_edge_map = r_edge
@@ -101,86 +136,91 @@ def get_tan_factor_based_on_expanding_edge(coeffs: np.ndarray):
 
     return max(r_edge_x / tan_r_edge_x, r_edge_y / tan_r_edge_y)
 
-def set_tan_factors(coeffs: np.ndarray):
+
+def set_tan_factors(coeffs: np.ndarray, degrees: np.ndarray):
     global g_tan_factors_base
     global g_transition_start
     global g_transition_end
 
     match g_args.map_model:
         case 'keep_center':
-            g_tan_factors_base = get_tan_factor_based_on_keeping_center(coeffs[:, 1])
+            g_tan_factors_base = get_tan_factor_based_on_keeping_center(coeffs[:, 1], degrees)
 
         case 'expand_edge' | 'transition':
             if g_args.mono:
-                g_tan_factors_base = get_tan_factor_based_on_expanding_edge(coeffs[:, 1])
+                g_tan_factors_base = get_tan_factor_based_on_expanding_edge(coeffs[:, 1], degrees)
             else:
                 tan_factors = np.array([
-                    get_tan_factor_based_on_expanding_edge(coeffs[:, 0]),
-                    get_tan_factor_based_on_expanding_edge(coeffs[:, 1]),
-                    get_tan_factor_based_on_expanding_edge(coeffs[:, 2]),
+                    get_tan_factor_based_on_expanding_edge(coeffs[:, 0], degrees),
+                    get_tan_factor_based_on_expanding_edge(coeffs[:, 1], degrees),
+                    get_tan_factor_based_on_expanding_edge(coeffs[:, 2], degrees),
                 ])
 
-                g_tan_factors_base = tan_factors.max()
+                g_tan_factors_base = float(tan_factors.max())
 
         case _:
-            g_tan_factors_base = np.array([0.1, 0.1, 0.1])
-    
+            g_tan_factors_base = 0.1
+
     r_max = get_r_from_pixel(0, 0)
     g_transition_start = g_args.transition_range[0] * r_max
     g_transition_end = g_args.transition_range[1] * r_max
 
-def get_antidistortion_map_texture_based_on_minisize(coeffs: np.ndarray):
+
+def get_antidistortion_map_texture_based_on_minisize(coeffs: np.ndarray, degrees: np.ndarray):
     # Only need to calculate 1/4 area by symmetry
     texture_width = g_args.resolution[0] >> 1
     texture_height = g_args.resolution[1] >> 1
 
-    texture = np.zeros([texture_height, texture_width * 3, 4], dtype = np.uint8, order = 'C')
+    texture = np.zeros([texture_height, texture_width * 3, 4], dtype=np.uint8, order='C')
 
     # Filter 45 degree symmetry direction area
     filter_refrence = texture_width - texture_height
+    x_grid, y_grid = np.meshgrid(
+        np.arange(texture_width, dtype=np.float64),
+        np.arange(texture_height, dtype=np.float64)
+    )
+    if filter_refrence >= 0:
+        mask = x_grid <= (y_grid + filter_refrence)
+    else:
+        mask = (x_grid - filter_refrence) >= y_grid
+
+    r_preset = np.sqrt((x_grid - g_center_shift_x) ** 2 + (y_grid - g_center_shift_y) ** 2)
+    r_active = r_preset[mask]
 
     for i in range(0, 3):
         if g_args.mono and i != 1:
             continue
 
-        poly = np.poly1d(coeffs[:, i])
+        tan_active = eval_odd_poly(coeffs[:, i], degrees, r_active)
+        ratio_active = np.divide(
+            g_tan_factors_base * tan_active,
+            r_active,
+            out=np.ones_like(r_active, dtype=np.float64),
+            where=r_active > 0.0
+        )
+
+        if g_args.map_model == 'transition':
+            below_start = r_active < g_transition_start
+            in_trans = (~below_start) & (r_active < g_transition_end)
+            ratio_active[below_start] = 1.0
+            if np.any(in_trans):
+                alpha = (r_active[in_trans] - g_transition_start) / (g_transition_end - g_transition_start)
+                ratio_active[in_trans] = (1.0 - alpha) + alpha * ratio_active[in_trans]
+
+        # Pack float32 ratio into 4 uint8 channels (little-endian IEEE 754)
+        packed = np.ascontiguousarray(ratio_active, dtype='<f4').view(np.uint8).reshape(-1, 4)
+
         x_offset = i * texture_width
-
-        for y in range(0, texture_height):
-            for x in range(0, texture_width):
-                if filter_refrence >= 0:
-                    if x > y + filter_refrence:
-                        continue
-                elif x - filter_refrence < y:
-                    continue
-
-                r_preset = get_r_from_pixel(x, y)
-
-                if g_args.map_model == 'transition':
-                    if r_preset < g_transition_start:
-                        ratio = 1.0
-                    else:
-                        ratio = g_tan_factors_base * poly(r_preset) / r_preset
-
-                        if r_preset < g_transition_end:
-                            alpha = (r_preset - g_transition_start) / (g_transition_end - g_transition_start)
-                            ratio = (1.0 - alpha) + alpha * ratio
-                else:
-                    ratio = g_tan_factors_base * poly(r_preset) / r_preset
-
-                map_bytes = np.float32(ratio).view(np.uint32).tobytes()
-                _x = x + x_offset
-                texture[y, _x, 0] = map_bytes[0]
-                texture[y, _x, 1] = map_bytes[1]
-                texture[y, _x, 2] = map_bytes[2]
-                texture[y, _x, 3] = map_bytes[3]
+        channel_slice = texture[:, x_offset:x_offset + texture_width, :]
+        channel_slice[mask] = packed
 
     return texture
 
-def get_antidistortion_map_texture_based_on_quarter(coeffs: np.ndarray):
+
+def get_antidistortion_map_texture_based_on_quarter(coeffs: np.ndarray, degrees: np.ndarray):
     # Only need to calculate 1/4 area by symmetry
-    texture = get_antidistortion_map_texture_based_on_minisize(coeffs)
-    texture_width = texture.shape[1] / 3
+    texture = get_antidistortion_map_texture_based_on_minisize(coeffs, degrees)
+    texture_width = texture.shape[1] // 3
     texture_height = texture.shape[0]
 
     # Filter 45 degree symmetry direction area
@@ -196,21 +236,23 @@ def get_antidistortion_map_texture_based_on_quarter(coeffs: np.ndarray):
             for x in range(0, texture_width):
                 if filter_refrence >= 0:
                     if x > y + filter_refrence:
-                        x_mirror = y - filter_refrence
-                        y_mirror = x + filter_refrence
+                        x_mirror = y + filter_refrence
+                        y_mirror = x - filter_refrence
                         texture[y, x + x_offset, :] = texture[y_mirror, x_mirror + x_offset, :]
                 elif x - filter_refrence < y:
-                    x_mirror = y + filter_refrence
-                    y_mirror = x - filter_refrence
+                    x_mirror = y - filter_refrence
+                    y_mirror = x + filter_refrence
                     texture[y, x + x_offset, :] = texture[y_mirror, x_mirror + x_offset, :]
 
     return texture
 
-def get_antidistortion_map_texture(coeffs: np.ndarray):
+
+def get_antidistortion_map_texture(coeffs: np.ndarray, degrees: np.ndarray):
     if g_args.minisize:
-        return get_antidistortion_map_texture_based_on_minisize(coeffs)
+        return get_antidistortion_map_texture_based_on_minisize(coeffs, degrees)
     else:
-        return get_antidistortion_map_texture_based_on_quarter(coeffs)
+        return get_antidistortion_map_texture_based_on_quarter(coeffs, degrees)
+
 
 def save_texture(file_name: str, texture: np.ndarray):
     if not os.path.exists(SAVE_MAP_FOLDER):
@@ -262,15 +304,16 @@ if __name__ == '__main__':
     g_center_shift_x = (g_args.resolution[0] - 1)*0.5
     g_center_shift_y = (g_args.resolution[1] - 1)*0.5
 
-    polyfit_coeffs = get_polyfit_coeffs()
-    if polyfit_coeffs.shape[0] > 1 and polyfit_coeffs.shape[1] == 3:
-        set_tan_factors(polyfit_coeffs)
+    polyfit_coeffs, polyfit_degrees = get_polyfit_coeffs()
+    if polyfit_coeffs.ndim == 2 and polyfit_coeffs.shape[0] >= 1 and polyfit_coeffs.shape[1] == 3:
+        print('Loaded coeffs: degrees=%s' % (polyfit_degrees.tolist()))
+        set_tan_factors(polyfit_coeffs, polyfit_degrees)
 
         print('Map tan factors base: %f' % (g_tan_factors_base))
         if g_args.map_model == 'transition':
             print('Transition range: [%f,%f]' % (g_transition_start, g_transition_end))
 
-        map_texture = get_antidistortion_map_texture(polyfit_coeffs)
+        map_texture = get_antidistortion_map_texture(polyfit_coeffs, polyfit_degrees)
         if map_texture.size > 0:
             save_texture(SAVE_MAP_NAME, map_texture)
         else:

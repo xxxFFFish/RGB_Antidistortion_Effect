@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import subprocess
 import shutil
@@ -24,7 +25,7 @@ def run_bake(m_model: str):
     global g_bake_count
 
     subprocess.run([
-        'python',
+        sys.executable,
         BAKE_SCRIPT,
         '-F', g_save_format,
         '-R', g_screen_width, g_screen_height,

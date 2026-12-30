@@ -1,5 +1,7 @@
 import os
+import sys
 import time
+import math
 import argparse
 import subprocess
 import cv2
@@ -25,6 +27,11 @@ g_width = 0
 g_height = 0
 g_map_shift = 0
 
+def positive_float(s: str) -> float:
+    f = float(s)
+    if f <= 0:
+        raise argparse.ArgumentTypeError(f"must > 0: in{f}")
+    return f
 
 def parse_argument():
     global g_args
@@ -36,6 +43,8 @@ def parse_argument():
     parser.add_argument('-F', '--fit-type', metavar='', type=str, choices=('stretch', 'cut'), default='stretch', help='choose fit type when the resolutions of map and image are not the same [stretch(default), cut]')
     parser.add_argument('--swap-edge', action='store_true', help='swap edge with expand edge mode?')
     parser.add_argument('-BC', '--border-color', metavar='', type=int, nargs=4, default=(0, 0, 0, 255), help='border color by RGBA [default: 0 0 0 255]')
+    parser.add_argument('-N', '--nearest', action='store_true', help='is nearest?')
+    parser.add_argument('-D', '--degree', type=positive_float, default=1.0, help='degree of antidistortion [default: 1.0]')
 
     g_args = parser.parse_args()
 
@@ -58,8 +67,8 @@ def get_map_texture():
     else:
         script_path = BAKE_MAP_SCRIPT_FOLDER + '/' + BAKE_MAP_SCRIPT
 
-        # Find none polyfit coeffs file, need to execute fit script.
-        params = ['python', script_path, '-M', g_args.map_model, '--minisize']
+        # Find none map texture file, need to execute bake_map script.
+        params = [sys.executable, script_path, '-M', g_args.map_model, '--minisize']
         if g_args.mono:
             params.append('--mono')
 
@@ -162,7 +171,7 @@ def get_source_image():
 
     return images
 
-def get_map_uv(map_texture: np.ndarray):
+def get_map_uv(map_texture: np.ndarray, degree: float = 1.0):
     x, y = np.meshgrid(np.arange(g_width), np.arange(g_height))
 
     coef_x = (2*x) // g_width
@@ -184,11 +193,13 @@ def get_map_uv(map_texture: np.ndarray):
 
     map_data = np.squeeze(map_data[y, x].view(np.float32))
 
+    map_data = 1.0 + degree*(map_data - 1.0)
+
     center_x = float(g_width // 2) - 0.5
     center_y = float(g_height // 2) - 0.5
 
-    map_x = (x.astype(np.float32) - center_x) * map_data + center_x
-    map_y = (y.astype(np.float32) - center_y) * map_data + center_y
+    map_x = map_data*(x.astype(np.float32) - center_x) + center_x
+    map_y = map_data*(y.astype(np.float32) - center_y) + center_y
 
     return map_x, map_y
 
@@ -206,25 +217,28 @@ def convert_image(map_texture: np.ndarray, image: np.ndarray):
     slice_width = map_texture.shape[1] // 3
 
     # R channel
-    map_x, map_y = get_map_uv(map_texture[:, 0:slice_width])
+    map_x, map_y = get_map_uv(map_texture[:, 0:slice_width], g_args.degree)
     image_r = cv2.remap(
-        image_r, map_x, map_y, cv2.INTER_LINEAR,
+        image_r, map_x, map_y,
+        cv2.INTER_NEAREST if g_args.nearest else cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=g_args.border_color[0]
     )
 
     # G channel
-    map_x, map_y = get_map_uv(map_texture[:, slice_width:slice_width*2])
+    map_x, map_y = get_map_uv(map_texture[:, slice_width:slice_width*2], g_args.degree)
     image_g = cv2.remap(
-        image_g, map_x, map_y, cv2.INTER_LINEAR,
+        image_g, map_x, map_y,
+        cv2.INTER_NEAREST if g_args.nearest else cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=g_args.border_color[1]
     )
 
     # B channel
-    map_x, map_y = get_map_uv(map_texture[:, slice_width*2:slice_width*3])
+    map_x, map_y = get_map_uv(map_texture[:, slice_width*2:slice_width*3], g_args.degree)
     image_b = cv2.remap(
-        image_b, map_x, map_y, cv2.INTER_LINEAR,
+        image_b, map_x, map_y,
+        cv2.INTER_NEAREST if g_args.nearest else cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=g_args.border_color[2]
     )
@@ -238,10 +252,11 @@ def convert_image_with_mono(map_texture: np.ndarray, image: np.ndarray):
         border_color = (g_args.border_color[2], g_args.border_color[1], g_args.border_color[0])
 
     # These calculation logics are equivalent to those in shader_effect_mask_minisize.gdshader of Godot.
-    map_x, map_y = get_map_uv(map_texture)
+    map_x, map_y = get_map_uv(map_texture, g_args.degree)
 
     return cv2.remap(
-        image, map_x, map_y, cv2.INTER_LINEAR,
+        image, map_x, map_y,
+        cv2.INTER_NEAREST if g_args.nearest else cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=border_color
     )
@@ -303,7 +318,8 @@ def convert_split_image(map_texture: np.ndarray, image: np.ndarray):
     # R channel
     map_x, map_y = get_split_map_uv(map_texture[:, 0:slice_width])
     image_r = cv2.remap(
-        image_r, map_x, map_y, cv2.INTER_LINEAR,
+        image_r, map_x, map_y,
+        cv2.INTER_NEAREST if g_args.nearest else cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=g_args.border_color[0]
     )
@@ -311,7 +327,8 @@ def convert_split_image(map_texture: np.ndarray, image: np.ndarray):
     # G channel
     map_x, map_y = get_split_map_uv(map_texture[:, slice_width:slice_width*2])
     image_g = cv2.remap(
-        image_g, map_x, map_y, cv2.INTER_LINEAR,
+        image_g, map_x, map_y,
+        cv2.INTER_NEAREST if g_args.nearest else cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=g_args.border_color[1]
     )
@@ -319,7 +336,8 @@ def convert_split_image(map_texture: np.ndarray, image: np.ndarray):
     # B channel
     map_x, map_y = get_split_map_uv(map_texture[:, slice_width*2:slice_width*3])
     image_b = cv2.remap(
-        image_b, map_x, map_y, cv2.INTER_LINEAR,
+        image_b, map_x, map_y,
+        cv2.INTER_NEAREST if g_args.nearest else cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=g_args.border_color[2]
     )
@@ -336,7 +354,8 @@ def convert_split_image_with_mono(map_texture: np.ndarray, image: np.ndarray):
     map_x, map_y = get_split_map_uv(map_texture)
 
     return cv2.remap(
-        image, map_x, map_y, cv2.INTER_LINEAR,
+        image, map_x, map_y,
+        cv2.INTER_NEAREST if g_args.nearest else cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=border_color
     )
@@ -354,6 +373,12 @@ def save_image(image: np.ndarray, name: str):
     
     if g_args.swap_edge:
         file_full_name += '_swap_edge'
+
+    if g_args.nearest:
+        file_full_name += '_nearest'
+
+    if not math.isclose(g_args.degree, 1.0):
+        file_full_name += f'_degree_{g_args.degree:.10g}'
 
     if g_args.split:
         file_full_name += '_split'

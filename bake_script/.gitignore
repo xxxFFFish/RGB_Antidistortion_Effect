@@ -2,6 +2,7 @@
 map_texture/
 
 raw_data/*.npy
+raw_data/*.npz
 raw_data/*.csv
 raw_data/*.png
 !raw_data/distortion_raw_data_r.csv
